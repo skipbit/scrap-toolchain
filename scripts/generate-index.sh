@@ -492,9 +492,11 @@ json.dump(data, sys.stdout)
     # listed with the values of this one, and so would the current ingots
     # when the registry cannot be read. In both cases keep the entry the
     # index has. Only the status is taken from the mold: it says whether to
-    # offer the version, not what was built. An active mold with nothing in
-    # the registry and no entry is left out, rather than offered without
-    # ingots.
+    # offer the version, not what was built. A mold that is not disabled,
+    # with nothing in the registry and no entry, is left out rather than
+    # offered without its cast ingots. A fetch mold is left out as well,
+    # upstream ingots included, so that a version appears once all its
+    # environments can be installed.
     registry_ingots="[]"
     if [[ "$source_type" == "build" || "$cast_envs" != "[]" ]]; then
         registry_read=$(collect_build_ingots "$family" "$version")
@@ -511,8 +513,8 @@ json.dump(data, sys.stdout)
             keep_reason="registry ingots are from another version of the mold"
         elif [[ "$registry_ingots" == "[]" && -n "$existing_entry" ]]; then
             keep_reason="registry ingots cannot be read"
-        elif [[ "$registry_ingots" == "[]" && "$status" == "active" ]]; then
-            keep_reason="registry has no ingots of the mold yet"
+        elif [[ "$registry_ingots" == "[]" && "$status" != "disabled" ]]; then
+            keep_reason="registry has no ingots of the mold (not built yet, or the registry cannot be read)"
         fi
 
         if [[ -n "$keep_reason" ]]; then

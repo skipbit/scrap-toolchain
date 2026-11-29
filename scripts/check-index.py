@@ -21,6 +21,7 @@ that one failed build does not hold back the rest of the index.
 Exit codes:
   0 = The index matches the molds, apart from the warnings
   1 = The index breaks at least one check; each problem is printed
+  2 = The arguments are wrong, or the --kept file cannot be read
 """
 
 import argparse
@@ -60,11 +61,14 @@ def load_molds(errors):
     return molds
 
 
-def load_kept(path):
+def load_kept(parser, path):
     if path is None:
         return set()
-    with open(path) as f:
-        return {tuple(line.split()) for line in f if line.strip()}
+    try:
+        with open(path) as f:
+            return {tuple(line.split()) for line in f if line.strip()}
+    except OSError as e:
+        parser.error(f"cannot read --kept {path}: {e.strerror}")
 
 
 def check_toolchain(name, toolchain, mold, tier1, errors, missing_ingots):
@@ -88,7 +92,7 @@ def check_toolchain(name, toolchain, mold, tier1, errors, missing_ingots):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--kept", help="molds whose entry was kept or left out")
-    kept = load_kept(parser.parse_args().kept)
+    kept = load_kept(parser, parser.parse_args().kept)
 
     errors = []
     warnings = []
