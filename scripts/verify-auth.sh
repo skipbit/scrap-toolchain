@@ -17,6 +17,11 @@ PROTECTED_BRANCH="main"
 # Set to a specific App slug (e.g., "scrap-toolchain-ci") to verify only that App.
 # When empty, any App with contents: write will pass the check.
 EXPECTED_APP_SLUG=""
+# The pull request rule of docs/admin/auth-setup.md (Step 5).
+# Merge methods are space-separated in alphabetical order.
+EXPECTED_APPROVALS=0
+EXPECTED_DISMISS_STALE=true
+EXPECTED_MERGE_METHODS="squash"
 
 # --- Colors (disabled if not a terminal) ---
 if [[ -t 1 ]]; then
@@ -39,6 +44,20 @@ warn() { echo -e "  ${YELLOW}WARN${RESET}: $1"; }
 info() { echo -e "  ${BOLD}INFO${RESET}: $1"; }
 
 FAILURES=0
+
+# Args: $1 = required approvals, $2 = dismiss stale approvals,
+#       $3 = allowed merge methods, $4 = where the rule was read
+check_pr_rule() {
+    local actual="approvals: $1, dismiss stale approvals: $2, merge methods: $3"
+    local expected="approvals: $EXPECTED_APPROVALS, dismiss stale approvals: $EXPECTED_DISMISS_STALE, merge methods: $EXPECTED_MERGE_METHODS"
+    if [[ "$actual" == "$expected" ]]; then
+        pass "Pull requests are required ($actual; $4)"
+    else
+        fail "Pull request rule does not match docs/admin/auth-setup.md ($4)"
+        info "Actual:   $actual"
+        info "Expected: $expected"
+    fi
+}
 
 # --- Pre-flight checks ---
 echo -e "${BOLD}Pre-flight checks${RESET}"
@@ -103,7 +122,16 @@ if [[ "$BP_HTTP_STATUS" =~ ^2 ]]; then
     # Check require PR reviews
     REQUIRE_PR=$(echo "$BP_JSON" | jq '.required_pull_request_reviews // empty' 2>/dev/null || echo "")
     if [[ -n "$REQUIRE_PR" ]]; then
-        pass "Pull request reviews are required"
+        # Legacy protection has no merge methods; the repository settings hold them.
+        MERGE_METHODS=$(gh api "repos/$REPO" --jq '[
+            (select(.allow_merge_commit) | "merge"),
+            (select(.allow_rebase_merge) | "rebase"),
+            (select(.allow_squash_merge) | "squash")
+        ] | join(" ")' 2>/dev/null || echo "unknown")
+        check_pr_rule \
+            "$(echo "$REQUIRE_PR" | jq -r '.required_approving_review_count // 0')" \
+            "$(echo "$REQUIRE_PR" | jq -r '.dismiss_stale_reviews // false')" \
+            "$MERGE_METHODS" "legacy rules"
     else
         fail "Pull request reviews are not required"
     fi
@@ -174,11 +202,15 @@ elif [[ "$BP_HTTP_STATUS" == "404" ]]; then
                     continue
                 fi
 
-                HAS_PR_RULE=$(echo "$RULESET_DETAIL" | jq '[.rules[] | select(.type == "pull_request")] | length' 2>/dev/null || echo "0")
-                if [[ "$HAS_PR_RULE" -gt 0 ]]; then
+                PR_RULE=$(echo "$RULESET_DETAIL" | jq '[.rules[] | select(.type == "pull_request")][0].parameters // empty' 2>/dev/null || echo "")
+                if [[ -n "$PR_RULE" ]]; then
                     PR_REVIEW_FOUND=true
                     RULESET_NAME=$(echo "$RULESET_DETAIL" | jq -r '.name // "unnamed"' 2>/dev/null || echo "unnamed")
-                    pass "Pull request reviews are required (ruleset: $RULESET_NAME)"
+                    check_pr_rule \
+                        "$(echo "$PR_RULE" | jq -r '.required_approving_review_count // 0')" \
+                        "$(echo "$PR_RULE" | jq -r '.dismiss_stale_reviews_on_push // false')" \
+                        "$(echo "$PR_RULE" | jq -r '.allowed_merge_methods // ["merge", "rebase", "squash"] | sort | join(" ")')" \
+                        "ruleset: $RULESET_NAME"
                     break
                 fi
             done
