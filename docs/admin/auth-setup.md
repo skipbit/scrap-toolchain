@@ -119,6 +119,7 @@ scripts/verify-auth.sh
 This script checks:
 - Repository secrets are configured (names only, not values)
 - Ruleset configuration is in place, and its pull request rule matches the approvals, stale approvals and merge methods above
+- The repository merge settings allow only squash merging
 - GitHub App installation is accessible
 - Repository workflow token permissions
 

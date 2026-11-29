@@ -18,7 +18,8 @@ PROTECTED_BRANCH="main"
 # When empty, any App with contents: write will pass the check.
 EXPECTED_APP_SLUG=""
 # The pull request rule of docs/admin/auth-setup.md (Step 5).
-# Merge methods are space-separated in alphabetical order.
+# Merge methods are space-separated in alphabetical order, and are
+# compared with the repository merge settings as well.
 EXPECTED_APPROVALS=0
 EXPECTED_DISMISS_STALE=true
 EXPECTED_MERGE_METHODS="squash"
@@ -45,17 +46,60 @@ info() { echo -e "  ${BOLD}INFO${RESET}: $1"; }
 
 FAILURES=0
 
-# Args: $1 = required approvals, $2 = dismiss stale approvals,
-#       $3 = allowed merge methods, $4 = where the rule was read
+# Args: $1 = JSON, $2 = jq filter
+# Prints the value, or exits with 2 when jq cannot read it. Assign the
+# output to a variable, so that set -e sees the failure.
+json_value() {
+    local value
+    if ! value=$(echo "$1" | jq -r "$2"); then
+        echo "Error: cannot read '$2' from the GitHub API response" >&2
+        exit 2
+    fi
+    echo "$value"
+}
+
+# Args: $1 = where the rule was read, $2 = required approvals,
+#       $3 = dismiss stale approvals, $4 = allowed merge methods (rulesets only)
 check_pr_rule() {
-    local actual="approvals: $1, dismiss stale approvals: $2, merge methods: $3"
-    local expected="approvals: $EXPECTED_APPROVALS, dismiss stale approvals: $EXPECTED_DISMISS_STALE, merge methods: $EXPECTED_MERGE_METHODS"
+    local actual="approvals: $2, dismiss stale approvals: $3"
+    local expected="approvals: $EXPECTED_APPROVALS, dismiss stale approvals: $EXPECTED_DISMISS_STALE"
+    if [[ $# -ge 4 ]]; then
+        actual+=", merge methods: $4"
+        expected+=", merge methods: $EXPECTED_MERGE_METHODS"
+    fi
     if [[ "$actual" == "$expected" ]]; then
-        pass "Pull requests are required ($actual; $4)"
+        pass "Pull requests are required ($actual; $1)"
     else
-        fail "Pull request rule does not match docs/admin/auth-setup.md ($4)"
+        fail "Pull request rule does not match docs/admin/auth-setup.md ($1)"
         info "Actual:   $actual"
         info "Expected: $expected"
+    fi
+}
+
+# The repository settings limit the merge methods on top of any rule.
+check_repo_merge_methods() {
+    local repo_json visible methods
+    if ! repo_json=$(gh api "repos/$REPO" 2>/dev/null); then
+        warn "Could not read the repository merge settings"
+        return
+    fi
+    visible=$(json_value "$repo_json" 'has("allow_squash_merge")')
+    if [[ "$visible" != "true" ]]; then
+        warn "Repository merge settings are not visible to this token (requires admin access)"
+        return
+    fi
+    methods=$(json_value "$repo_json" '[
+        (select(.allow_merge_commit) | "merge"),
+        (select(.allow_rebase_merge) | "rebase"),
+        (select(.allow_squash_merge) | "squash")
+    ] | join(" ")')
+    if [[ "$methods" == "$EXPECTED_MERGE_METHODS" ]]; then
+        pass "Repository merge settings allow: $methods"
+    else
+        fail "Repository merge settings do not match docs/admin/auth-setup.md"
+        info "Actual:   merge methods: $methods"
+        info "Expected: merge methods: $EXPECTED_MERGE_METHODS"
+        info "Change them in Settings > General > Pull Requests"
     fi
 }
 
@@ -123,15 +167,9 @@ if [[ "$BP_HTTP_STATUS" =~ ^2 ]]; then
     REQUIRE_PR=$(echo "$BP_JSON" | jq '.required_pull_request_reviews // empty' 2>/dev/null || echo "")
     if [[ -n "$REQUIRE_PR" ]]; then
         # Legacy protection has no merge methods; the repository settings hold them.
-        MERGE_METHODS=$(gh api "repos/$REPO" --jq '[
-            (select(.allow_merge_commit) | "merge"),
-            (select(.allow_rebase_merge) | "rebase"),
-            (select(.allow_squash_merge) | "squash")
-        ] | join(" ")' 2>/dev/null || echo "unknown")
-        check_pr_rule \
-            "$(echo "$REQUIRE_PR" | jq -r '.required_approving_review_count // 0')" \
-            "$(echo "$REQUIRE_PR" | jq -r '.dismiss_stale_reviews // false')" \
-            "$MERGE_METHODS" "legacy rules"
+        APPROVALS=$(json_value "$REQUIRE_PR" '.required_approving_review_count // 0')
+        DISMISS_STALE=$(json_value "$REQUIRE_PR" '.dismiss_stale_reviews // false')
+        check_pr_rule "legacy rules" "$APPROVALS" "$DISMISS_STALE"
     else
         fail "Pull request reviews are not required"
     fi
@@ -145,7 +183,7 @@ if [[ "$BP_HTTP_STATUS" =~ ^2 ]]; then
     fi
 elif [[ "$BP_HTTP_STATUS" == "404" ]]; then
     # Legacy API returned 404 — try Rulesets API (GitHub repository rules)
-    RULESETS_JSON=$(gh api "repos/$REPO/rulesets" 2>/dev/null || echo "[]")
+    RULESETS_JSON=$(gh api --paginate --slurp "repos/$REPO/rulesets" 2>/dev/null | jq 'add // []' || echo "[]")
     RULESET_COUNT=$(echo "$RULESETS_JSON" | jq 'length' 2>/dev/null || echo "0")
 
     if [[ "$RULESET_COUNT" -gt 0 ]]; then
@@ -194,29 +232,36 @@ elif [[ "$BP_HTTP_STATUS" == "404" ]]; then
         else
             pass "Branch protection is enabled for '$PROTECTED_BRANCH' (rulesets)"
 
-            # Check each matching ruleset for pull_request rule
-            PR_REVIEW_FOUND=false
+            # GitHub applies the strictest values of all the pull_request
+            # rules, so only a single one can be compared with the docs.
+            PR_RULE_COUNT=0
+            PR_RULESET_NAMES=""
+            PR_PARAMS=""
             for ruleset_id in $MATCHING_IDS; do
                 RULESET_DETAIL=$(gh api "repos/$REPO/rulesets/$ruleset_id" 2>/dev/null || echo "")
                 if [[ -z "$RULESET_DETAIL" ]]; then
                     continue
                 fi
 
-                PR_RULE=$(echo "$RULESET_DETAIL" | jq '[.rules[] | select(.type == "pull_request")][0].parameters // empty' 2>/dev/null || echo "")
-                if [[ -n "$PR_RULE" ]]; then
-                    PR_REVIEW_FOUND=true
+                HAS_PR_RULE=$(json_value "$RULESET_DETAIL" '[.rules[] | select(.type == "pull_request")] | length')
+                if [[ "$HAS_PR_RULE" -gt 0 ]]; then
+                    PR_RULE_COUNT=$((PR_RULE_COUNT + 1))
                     RULESET_NAME=$(echo "$RULESET_DETAIL" | jq -r '.name // "unnamed"' 2>/dev/null || echo "unnamed")
-                    check_pr_rule \
-                        "$(echo "$PR_RULE" | jq -r '.required_approving_review_count // 0')" \
-                        "$(echo "$PR_RULE" | jq -r '.dismiss_stale_reviews_on_push // false')" \
-                        "$(echo "$PR_RULE" | jq -r '.allowed_merge_methods // ["merge", "rebase", "squash"] | sort | join(" ")')" \
-                        "ruleset: $RULESET_NAME"
-                    break
+                    PR_RULESET_NAMES="${PR_RULESET_NAMES:+$PR_RULESET_NAMES, }$RULESET_NAME"
+                    PR_PARAMS=$(json_value "$RULESET_DETAIL" '[.rules[] | select(.type == "pull_request")][0].parameters // {}')
                 fi
             done
 
-            if [[ "$PR_REVIEW_FOUND" == "false" ]]; then
+            if [[ "$PR_RULE_COUNT" -eq 0 ]]; then
                 fail "Pull request reviews are not required in any active ruleset"
+            elif [[ "$PR_RULE_COUNT" -gt 1 ]]; then
+                fail "More than one active ruleset has a pull request rule: $PR_RULESET_NAMES"
+                info "docs/admin/auth-setup.md describes a single ruleset; GitHub applies the strictest values of all of them"
+            else
+                APPROVALS=$(json_value "$PR_PARAMS" '.required_approving_review_count // 0')
+                DISMISS_STALE=$(json_value "$PR_PARAMS" '.dismiss_stale_reviews_on_push // false')
+                MERGE_METHODS=$(json_value "$PR_PARAMS" '.allowed_merge_methods // ["merge", "rebase", "squash"] | sort | join(" ")')
+                check_pr_rule "ruleset: $PR_RULESET_NAMES" "$APPROVALS" "$DISMISS_STALE" "$MERGE_METHODS"
             fi
 
             # Status checks are often configured later
@@ -252,6 +297,7 @@ elif [[ "$BP_HTTP_STATUS" =~ ^5 ]]; then
 else
     warn "Cannot check branch protection: unexpected HTTP status $BP_HTTP_STATUS"
 fi
+check_repo_merge_methods
 echo ""
 
 # --- Check 3: GitHub App installation ---
