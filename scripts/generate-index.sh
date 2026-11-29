@@ -10,6 +10,9 @@
 #   GITHUB_TOKEN      — GitHub token for OCI Registry API authentication (optional;
 #                       anonymous access is used for public packages if unset)
 #   GITHUB_REPOSITORY — GitHub repository in owner/repo format (e.g., skipbit/scrap-toolchain)
+#   KEPT_FILE         — File to write the molds whose entry was kept or left
+#                       out, one "family version" per line (optional;
+#                       check-index.py --kept reads it)
 #
 # Exit codes:
 #   0 = Index generated successfully
@@ -21,6 +24,10 @@ set -euo pipefail
 ARTIFACT_DIR="${ARTIFACT_DIR:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}"
+KEPT_FILE="${KEPT_FILE:-}"
+if [[ -n "$KEPT_FILE" ]]; then
+    : > "$KEPT_FILE"
+fi
 
 MAX_API_RETRIES=3
 MOLDS_DIR="molds"
@@ -485,7 +492,9 @@ json.dump(data, sys.stdout)
     # listed with the values of this one, and so would the current ingots
     # when the registry cannot be read. In both cases keep the entry the
     # index has. Only the status is taken from the mold: it says whether to
-    # offer the version, not what was built.
+    # offer the version, not what was built. An active mold with nothing in
+    # the registry and no entry is left out, rather than offered without
+    # ingots.
     registry_ingots="[]"
     if [[ "$source_type" == "build" || "$cast_envs" != "[]" ]]; then
         registry_read=$(collect_build_ingots "$family" "$version")
@@ -502,10 +511,15 @@ json.dump(data, sys.stdout)
             keep_reason="registry ingots are from another version of the mold"
         elif [[ "$registry_ingots" == "[]" && -n "$existing_entry" ]]; then
             keep_reason="registry ingots cannot be read"
+        elif [[ "$registry_ingots" == "[]" && "$status" == "active" ]]; then
+            keep_reason="registry has no ingots of the mold yet"
         fi
 
         if [[ -n "$keep_reason" ]]; then
             MOLD_KEPT=$((MOLD_KEPT + 1))
+            if [[ -n "$KEPT_FILE" ]]; then
+                echo "${family} ${version}" >> "$KEPT_FILE"
+            fi
             if [[ -n "$existing_entry" ]]; then
                 warn "${family} ${version}: ${keep_reason}; kept the current entry"
                 TOOLCHAINS_JSON=$(jq --argjson tc "$existing_entry" '. + [$tc]' <<< "$TOOLCHAINS_JSON")
