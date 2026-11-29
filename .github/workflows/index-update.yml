@@ -78,11 +78,13 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           chmod +x scripts/generate-index.sh
-          scripts/generate-index.sh
+          KEPT_FILE="$RUNNER_TEMP/kept-molds.txt" scripts/generate-index.sh
 
-      # A failure here leaves index.toml unpushed.
+      # A failure here leaves index.toml unpushed. A mold whose ingots were
+      # not built is a warning here, so that it does not hold back the
+      # others; the weekly Index Check fails on it until it is built.
       - name: Check index against molds
-        run: python3 scripts/check-index.py
+        run: python3 scripts/check-index.py --kept "$RUNNER_TEMP/kept-molds.txt"
 
       - name: Commit and push
         env:
@@ -117,8 +119,8 @@ jobs:
               git pull --rebase
 
               chmod +x scripts/generate-index.sh
-              scripts/generate-index.sh
-              python3 scripts/check-index.py
+              KEPT_FILE="$RUNNER_TEMP/kept-molds.txt" scripts/generate-index.sh
+              python3 scripts/check-index.py --kept "$RUNNER_TEMP/kept-molds.txt"
 
               if [[ -z "$(git status --porcelain -- index.toml)" ]]; then
                 echo "No changes after regeneration"

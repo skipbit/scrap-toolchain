@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check index.toml against the molds it is generated from.
 
-Usage: check-index.py
+Usage: check-index.py [--kept FILE]
   Run from the repository root directory.
 
 Checks:
@@ -13,11 +13,18 @@ Checks:
 The environments a toolchain supports are given by
 scripts/mold-environments.py.
 
+--kept FILE names the molds whose entry generate-index.sh kept or left out
+because their ingots were not built, one "family version" per line. For
+those molds, a missing ingot or a missing entry is printed as a warning, so
+that one failed build does not hold back the rest of the index.
+
 Exit codes:
-  0 = The index matches the molds
+  0 = The index matches the molds, apart from the warnings
   1 = The index breaks at least one check; each problem is printed
+  2 = The arguments are wrong, or the --kept file cannot be read
 """
 
+import argparse
 import importlib.util
 import sys
 import tomllib
@@ -54,7 +61,17 @@ def load_molds(errors):
     return molds
 
 
-def check_toolchain(name, toolchain, mold, tier1, errors):
+def load_kept(parser, path):
+    if path is None:
+        return set()
+    try:
+        with open(path) as f:
+            return {tuple(line.split()) for line in f if line.strip()}
+    except OSError as e:
+        parser.error(f"cannot read --kept {path}: {e.strerror}")
+
+
+def check_toolchain(name, toolchain, mold, tier1, errors, missing_ingots):
     status = toolchain.get("status")
     if status not in STATUSES:
         errors.append(f"{name}: status is {status!r}")
@@ -69,11 +86,16 @@ def check_toolchain(name, toolchain, mold, tier1, errors):
     ingots = {environments.environment(i) for i in toolchain.get("ingots", [])}
     if status == "active" or (status == "disabled" and ingots):
         for missing in sorted(environments.supported_environments(mold, tier1) - ingots):
-            errors.append(f"{name}: has no ingot for {missing}")
+            missing_ingots.append(f"{name}: has no ingot for {missing}")
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kept", help="molds whose entry was kept or left out")
+    kept = load_kept(parser, parser.parse_args().kept)
+
     errors = []
+    warnings = []
     with open("index.toml", "rb") as f:
         index = tomllib.load(f)
     tier1 = environments.tier1_environments()
@@ -86,13 +108,18 @@ def main():
         if key in listed:
             errors.append(f"{name}: is listed more than once")
         listed.add(key)
-        check_toolchain(name, toolchain, molds.get(key), tier1, errors)
-    for family, version in sorted(molds.keys() - listed):
-        errors.append(f"{family} {version}: has a mold but is not in the index")
+        missing_ingots = warnings if key in kept else errors
+        check_toolchain(name, toolchain, molds.get(key), tier1, errors, missing_ingots)
+    for key in sorted(molds.keys() - listed):
+        unlisted = warnings if key in kept else errors
+        unlisted.append(f"{' '.join(key)}: has a mold but is not in the index")
 
+    for warning in warnings:
+        print(f"::warning::{warning} (its ingots were not built)")
     for error in errors:
         print(f"::error::{error}")
-    print(f"{len(listed)} toolchains, {len(molds)} molds, {len(errors)} problems")
+    print(f"{len(listed)} toolchains, {len(molds)} molds, {len(errors)} problems, "
+          f"{len(warnings)} warnings")
     return 1 if errors else 0
 
 
