@@ -92,6 +92,7 @@ Go to **Repository Settings** > **Rules** > **Rulesets** > **New ruleset** > **N
     - Required approvals: 0 (the author of a pull request cannot approve it, so with a single maintainer any higher count blocks every pull request the maintainer opens)
     - [x] Dismiss stale pull request approvals when new commits are pushed
     - Allowed merge methods: Squash
+    - `scripts/verify-auth.sh` checks these three values against `EXPECTED_APPROVALS`, `EXPECTED_DISMISS_STALE` and `EXPECTED_MERGE_METHODS`, so change them together
   - [x] Require status checks to pass
     - Add required checks (after workflows are created):
       - `validate` (from `pr-validation.yml`), with **GitHub Actions** as its source
@@ -117,7 +118,8 @@ scripts/verify-auth.sh
 
 This script checks:
 - Repository secrets are configured (names only, not values)
-- Ruleset configuration is in place
+- Ruleset configuration is in place, and its pull request rule matches the approvals, stale approvals and merge methods above
+- The repository merge settings allow only squash merging
 - GitHub App installation is accessible
 - Repository workflow token permissions
 
