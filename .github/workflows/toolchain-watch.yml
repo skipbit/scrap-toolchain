@@ -1,12 +1,12 @@
 name: Toolchain Watch
 
 # Opens one pull request per upstream release that has no mold yet, and
-# one per mold to which upstream has since published binaries for the
-# environments it lacks. The pull requests are reviewed and merged by hand;
+# one per environment that a mold lacks and for which upstream has since
+# published binaries. The pull requests are reviewed and merged by hand;
 # merging starts Ingot Cast as for any other mold change.
 #
-# A pull request is opened once per release or per set of binaries.
-# Closing it without merging keeps them out: the workflow does not open it
+# A pull request is opened once per release or per environment of a mold.
+# Closing it without merging keeps it out: the workflow does not open it
 # again.
 on:
   schedule:
@@ -85,9 +85,9 @@ jobs:
             if [[ "$(jq length <<< "$ADD")" -eq 0 ]]; then
               echo "None."
             else
-              echo "| Mold | Environments | Copied from | Files |"
-              echo "|------|--------------|-------------|-------|"
-              jq -r '.[] | "| \(.mold) | \(.environments | join(", ")) | \(.base) | \(.files | join(", ")) |"' <<< "$ADD"
+              echo "| Mold | Environment | Copied from | Files |"
+              echo "|------|-------------|-------------|-------|"
+              jq -r '.[] | "| \(.mold) | \(.environment) | \(.base) | \(.files | join(", ")) |"' <<< "$ADD"
             fi
             echo
             echo "## Log"
@@ -176,7 +176,7 @@ jobs:
         if: >-
           steps.earlier.outputs.skip == 'false' && steps.mold.outputs.type == 'fetch'
           && (matrix.release.kind == 'new'
-              || contains(join(matrix.release.environments, ' '), 'linux-'))
+              || startsWith(matrix.release.environment, 'linux-'))
         env:
           KIND: ${{ matrix.release.kind }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
@@ -265,12 +265,12 @@ jobs:
           NEWEST: ${{ matrix.release.newest }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
           MISSING: ${{ join(matrix.release.missing, ', ') }}
-          ENVIRONMENTS: ${{ join(matrix.release.environments, ', ') }}
+          ENVIRONMENT: ${{ matrix.release.environment }}
           FILES: ${{ join(matrix.release.files, ', ') }}
           SOURCE_TYPE: ${{ steps.mold.outputs.type }}
         run: |
           if [[ "$KIND" == "add" ]]; then
-            TITLE="feat: add ${ENVIRONMENTS} binaries to the ${FAMILY^^} ${VERSION} mold"
+            TITLE="feat: add ${ENVIRONMENT} binaries to the ${FAMILY^^} ${VERSION} mold"
             KEPT_OUT="these binaries"
           else
             TITLE="feat: add ${FAMILY^^} ${VERSION} mold definition"
@@ -292,18 +292,22 @@ jobs:
             fi
             echo
             if [[ "$KIND" == "new" && "$BASE" != "$NEWEST" ]]; then
-              # Each mold with its version and checksums masked
+              # Each mold with its version and checksums masked, and the base
+              # without the platforms it has beyond the newest mold
               base_version="${BASE##*/}"
               newest_version="${NEWEST##*/}"
+              python3 scripts/lib/mold-text.py shared "${BASE}/mold.toml" "${NEWEST}/mold.toml" \
+                > base-shared.toml
               sed -E "s/${base_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
-                "${BASE}/mold.toml" > base-masked.toml
+                base-shared.toml > base-masked.toml
               sed -E "s/${newest_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
                 "${NEWEST}/mold.toml" > newest-masked.toml
-              DIFFER=$(diff base-masked.toml newest-masked.toml | grep -c '^>' || true)
+              DIFFER=$(diff base-masked.toml newest-masked.toml | grep -c '^[<>]' || true)
               echo "**\`${BASE}\` is not the newest mold.** It is copied because"
               echo "its binaries cover the most platforms. Changes made only in"
-              echo "\`${NEWEST}\` are not carried over. Lines of it that differ"
-              echo "other than in the version and checksums: ${DIFFER}."
+              echo "\`${NEWEST}\` are not carried over. Lines added or removed"
+              echo "between the two, other than in the version, the checksums"
+              echo "and the platforms only \`${BASE}\` has: ${DIFFER}."
               echo
             fi
             if [[ -n "$MISSING" ]]; then

@@ -10,6 +10,7 @@ Usage:
   mold-text.py added-urls <base mold.toml> <old> <new> <mold.toml> <file ...>
   mold-text.py add <base mold.toml> <old> <new> <checksums> <mold.toml>
                    <file ...>
+  mold-text.py shared <mold.toml> <other mold.toml>
 
 urls prints the download URLs of the base mold with version <old>
 replaced by <new>, one per line, leaving out the binaries whose file names
@@ -36,6 +37,9 @@ add adds to <mold.toml>, the mold of <new>, the binaries of the base mold
 that download the given files. They go after its last binary, with their
 subtables. <checksums> holds the URLs of the added files. The mold is
 checked afterwards.
+
+shared prints <mold.toml> without the binaries, with their subtables, for
+the environments that <other mold.toml> has no binary for.
 
 The mold is edited as text rather than re-serialized, so that comments and
 layout carry over.
@@ -78,12 +82,13 @@ def derived_urls(source, old, new, missing):
     return [url.replace(old, new) for url in urls]
 
 
+def environment(binary):
+    return f"{binary['platform']}-{binary['arch']}"
+
+
 def added_urls(base_source, mold_source, mold, old, new, files):
     if 'platforms' in mold_source:
         sys.exit(f'{mold} lists its platforms; add them by hand')
-    def environment(binary):
-        return f"{binary['platform']}-{binary['arch']}"
-
     have = {file_name(b['url']) for b in mold_source.get('binaries', [])}
     covered = {environment(b) for b in mold_source.get('binaries', [])}
     offered = {file_name(b['url'].replace(old, new)): b for b in base_source.get('binaries', [])}
@@ -238,6 +243,23 @@ def added_text(base_text, mold_text, old, new, checksums, files):
     return ''.join(line for block in blocks for line in block)
 
 
+def shared_text(text, other_source):
+    """Returns text without the binary entries, with their subtables, for
+    the environments that other_source has no binary for."""
+    kept = {environment(b) for b in other_source.get('binaries', [])}
+    environments = [environment(b) for b in tomllib.loads(text)['source'].get('binaries', [])]
+    out, index, dropped = [], -1, False
+    for block in split_blocks(text):
+        if block[0].startswith('[[source.binaries]]'):
+            index += 1
+            dropped = environments[index] not in kept
+        elif not block[0].startswith('[source.binaries.'):
+            dropped = False
+        if not dropped:
+            out += block
+    return ''.join(out)
+
+
 def check_written(path, new, checksums, exact=True):
     """The result must parse, name the new version, and every binary and
     build source must have a valid checksum. With exact, its URLs must be
@@ -300,6 +322,10 @@ def main(argv):
         with open(mold, 'w') as f:
             f.write(text)
         check_written(mold, new, checksums, exact=False)
+    elif command == 'shared' and len(args) == 2:
+        mold, other = args
+        with open(mold) as f:
+            print(shared_text(f.read(), load_source(other)), end='')
     else:
         print(__doc__.split('\n\n')[1], file=sys.stderr)
         return 2

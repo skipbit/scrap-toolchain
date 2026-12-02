@@ -7,10 +7,12 @@
 #
 # For each family under molds/, lists the stable upstream releases newer
 # than the newest registered version. Older releases are not listed. Their
-# molds are derived from the template: the newest mold among those whose
-# binaries cover the most environments (platform and architecture), so that
-# a mold registered while upstream had not published every binary is not
-# copied.
+# molds are derived from the template, so that a mold registered while
+# upstream had not published every binary is not copied. The template is
+# picked among the molds that download every file the newest mold
+# downloads, with their versions replaced: the newest of those whose
+# binaries cover the most environments (platform and architecture). Molds
+# from before upstream renamed its files are never picked.
 #
 # Upstream uploads release files some hours after tagging, and occasionally
 # never uploads one of them. A release with files missing is left for a
@@ -21,23 +23,23 @@
 # The molds of the major version of the template, and of the newest major
 # version, that cover fewer environments are checked again: the binaries of
 # the template for the environments they lack are listed as soon as
-# upstream has published them. Older major versions are not checked, since
-# some of their environments were left out on purpose. A mold that lists
-# its platforms is left to be changed by hand.
+# upstream has published them, one environment at a time. Older major
+# versions are not checked, since some of their environments were left out
+# on purpose. A mold that lists its platforms is left to be changed by hand.
 #
-# Output: JSON array on stdout, one object per release or per mold to add
-# binaries to:
+# Output: JSON array on stdout, one object per release or per environment
+# to add to a mold:
 #   {"kind": "new", "id": "llvm-23.1.0", "family": "llvm",
 #    "version": "23.1.0", "base": "molds/llvm/22.1.0",
 #    "newest": "molds/llvm/22.1.1",
 #    "missing": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
 #   {"kind": "add", "id": "llvm-23.1.0-darwin-aarch64", "family": "llvm",
 #    "version": "23.1.0", "base": "molds/llvm/23.1.1",
-#    "mold": "molds/llvm/23.1.0", "environments": ["darwin-aarch64"],
+#    "mold": "molds/llvm/23.1.0", "environment": "darwin-aarch64",
 #    "files": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
 # where base is the template, newest is the newest registered mold,
-# missing lists the files of the template that a new release does not have, and files lists the files to add to mold for
-# the environments it lacks.
+# missing lists the files of the template that a new release does not
+# have, and files lists the files to add to mold for the environment.
 #
 # Environment variables:
 #   GH_TOKEN — GitHub token for the release API (optional locally when gh is
@@ -114,12 +116,36 @@ environment_count() {
     fi
 }
 
+# Args: $1 = mold dir, $2 = mold version, $3 = other mold dir,
+#       $4 = other version
+# Succeeds when the mold downloads every file the other mold downloads,
+# with its version replaced by the other version.
+downloads_all() {
+    python3 - "$1/mold.toml" "$2" "$3/mold.toml" "$4" <<'EOF'
+import sys, tomllib
+def files(path, old, new):
+    with open(path, 'rb') as f:
+        source = tomllib.load(f)['source']
+    urls = [b['url'] for b in source.get('binaries', [])]
+    if 'upstream' in source:
+        urls.append(source['upstream']['url'])
+    if 'build' in source:
+        urls.append(source['build']['source_url'])
+    return {url.rsplit('/', 1)[1].replace(old, new) for url in urls}
+mold, version, other, other_version = sys.argv[1:]
+sys.exit(0 if files(other, other_version, other_version)
+         <= files(mold, version, other_version) else 1)
+EOF
+}
+
 # Args: $1 = family dir, $2 = registered versions, one per line, oldest first
-# Output: the newest version among those whose binaries cover the most
-# environments
+# Output: the newest version among those that download every file of the
+# newest version and whose binaries cover the most environments
 template_version() {
-    local version count best=-1 template=""
+    local newest version count best=-1 template=""
+    newest=$(tail -1 <<< "$2")
     while read -r version; do
+        downloads_all "$1$version" "$version" "$1$newest" "$newest" || continue
         count=$(environment_count "$1$version" "$version")
         if [[ $count -ge $best ]]; then
             best=$count
@@ -207,28 +233,26 @@ add_release() {
 }
 
 # Args: $1 = family, $2 = version, $3 = base mold dir, $4 = mold dir,
-#       $5 = space-separated environments, $6.. = files
+#       $5 = environment, $6.. = files
 add_binaries() {
-    local family="$1" version="$2" base="$3" mold="$4" environments="$5"
+    local family="$1" version="$2" base="$3" mold="$4" environment="$5"
     shift 5
     RESULT=$(jq --arg f "$family" --arg v "$version" --arg b "$base" --arg m "$mold" \
-        --arg e "$environments" \
-        --args '($e | split(" ")) as $envs
-                | . + [{kind: "add", id: "\($f)-\($v)-\($envs | join("-"))", family: $f,
-                        version: $v, base: $b, mold: $m, environments: $envs,
-                        files: $ARGS.positional}]' "$@" <<< "$RESULT")
+        --arg e "$environment" \
+        --args '. + [{kind: "add", id: "\($f)-\($v)-\($e)", family: $f, version: $v,
+                      base: $b, mold: $m, environment: $e, files: $ARGS.positional}]' \
+        "$@" <<< "$RESULT")
 }
 
-# Lists the binaries of the template for the environments that the molds of
-# its major version and of the newest major version lack, when upstream has
-# published them.
+# Lists, one environment at a time, the binaries of the template for the
+# environments that the molds of its major version and of the newest major
+# version lack, when upstream has published all of them.
 # Args: $1 = family, $2 = template version, $3 = newest version,
 #       $4 = registered versions, one per line, $5 = upstream releases
 recheck_molds() {
     local family="$1" template="$2" newest="$3" versions="$4" releases="$5"
     local base="${MOLDS_DIR}/${family}/${template}"
-    local version mold have offered assets environment file
-    local added_environments added_files
+    local version mold have offered assets environment file env_files unpublished
     while read -r version; do
         [[ "$version" != "$template" ]] || continue
         [[ "${version%%.*}" == "${template%%.*}" || "${version%%.*}" == "${newest%%.*}" ]] \
@@ -237,26 +261,24 @@ recheck_molds() {
         have=$(binary_files "$mold" "$version" "$version" | cut -f1)
         offered=$(binary_files "$base" "$template" "$version")
         assets=$(awk -F'\t' -v v="$version" '$1 == v { print $3 }' <<< "$releases")
-        added_environments=()
-        added_files=()
-        while IFS=$'\t' read -r environment file; do
+        while read -r environment; do
             [[ -n "$environment" ]] || continue
             grep -qxF "$environment" <<< "$have" && continue
-            if is_published "$family" "$version" "$file" "$assets"; then
-                added_environments+=("$environment")
-                added_files+=("$file")
+            env_files=()
+            unpublished=()
+            while read -r file; do
+                env_files+=("$file")
+                is_published "$family" "$version" "$file" "$assets" || unpublished+=("$file")
+            done < <(awk -F'\t' -v e="$environment" '$1 == e { print $2 }' <<< "$offered")
+            if [[ ${#unpublished[@]} -gt 0 ]]; then
+                log "${family}: ${version} lacks ${environment}; upstream has no ${unpublished[*]}"
+            elif lists_platforms "$mold"; then
+                log "${family}: ${version} lacks ${environment} and lists its platforms; left"
             else
-                log "${family}: ${version} lacks ${environment}; upstream has no ${file}"
+                log "${family}: ${version} lacks ${environment}; listed to add ${env_files[*]}"
+                add_binaries "$family" "$version" "$base" "$mold" "$environment" "${env_files[@]}"
             fi
-        done <<< "$offered"
-        [[ ${#added_files[@]} -gt 0 ]] || continue
-        if lists_platforms "$mold"; then
-            log "${family}: ${version} lacks ${added_environments[*]} and lists its platforms; left"
-            continue
-        fi
-        log "${family}: ${version} lacks ${added_environments[*]}; listed to add ${added_files[*]}"
-        add_binaries "$family" "$version" "$base" "$mold" \
-            "${added_environments[*]}" "${added_files[@]}"
+        done < <(cut -f1 <<< "$offered" | sort -u)
     done <<< "$versions"
 }
 
@@ -306,4 +328,4 @@ for family_dir in "$MOLDS_DIR"/*/; do
     recheck_molds "$family" "$template" "$newest" "$versions" "$releases"
 done
 
-jq 'sort_by(.family, (.version | split(".") | map(tonumber)), .kind)' <<< "$RESULT"
+jq 'sort_by(.family, (.version | split(".") | map(tonumber)), .kind, .id)' <<< "$RESULT"
