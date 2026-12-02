@@ -50,6 +50,8 @@
 #   2 = Internal error (missing tools, unknown family, upstream unreachable)
 
 set -euo pipefail
+# A failure inside $(...) stops the script too.
+shopt -s inherit_errexit
 
 MOLDS_DIR="molds"
 GNU_GCC_URL="https://ftp.gnu.org/gnu/gcc/"
@@ -95,12 +97,13 @@ for b in source.get('binaries', []):
 EOF
 }
 
-# Args: $1 = mold dir. Succeeds when the mold lists its platforms.
+# Args: $1 = mold dir
+# Output: "yes" when the mold lists its platforms, otherwise "no"
 lists_platforms() {
     python3 - "$1/mold.toml" <<'EOF'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as f:
-    sys.exit(0 if 'platforms' in tomllib.load(f)['source'] else 1)
+    print('yes' if 'platforms' in tomllib.load(f)['source'] else 'no')
 EOF
 }
 
@@ -118,8 +121,8 @@ environment_count() {
 
 # Args: $1 = mold dir, $2 = mold version, $3 = other mold dir,
 #       $4 = other version
-# Succeeds when the mold downloads every file the other mold downloads,
-# with its version replaced by the other version.
+# Output: "yes" when the mold downloads every file the other mold
+# downloads, with its version replaced by the other version, otherwise "no"
 downloads_all() {
     python3 - "$1/mold.toml" "$2" "$3/mold.toml" "$4" <<'EOF'
 import sys, tomllib
@@ -133,8 +136,8 @@ def files(path, old, new):
         urls.append(source['build']['source_url'])
     return {url.rsplit('/', 1)[1].replace(old, new) for url in urls}
 mold, version, other, other_version = sys.argv[1:]
-sys.exit(0 if files(other, other_version, other_version)
-         <= files(mold, version, other_version) else 1)
+print('yes' if files(other, other_version, other_version)
+      <= files(mold, version, other_version) else 'no')
 EOF
 }
 
@@ -142,10 +145,11 @@ EOF
 # Output: the newest version among those that download every file of the
 # newest version and whose binaries cover the most environments
 template_version() {
-    local newest version count best=-1 template=""
+    local newest version eligible count best=-1 template=""
     newest=$(tail -1 <<< "$2")
     while read -r version; do
-        downloads_all "$1$version" "$version" "$1$newest" "$newest" || continue
+        eligible=$(downloads_all "$1$version" "$version" "$1$newest" "$newest")
+        [[ "$eligible" == yes ]] || continue
         count=$(environment_count "$1$version" "$version")
         if [[ $count -ge $best ]]; then
             best=$count
@@ -252,7 +256,8 @@ add_binaries() {
 recheck_molds() {
     local family="$1" template="$2" newest="$3" versions="$4" releases="$5"
     local base="${MOLDS_DIR}/${family}/${template}"
-    local version mold have offered assets environment file env_files unpublished
+    local version mold have offered offered_environments assets environment
+    local files_of_env file env_files unpublished listed
     while read -r version; do
         [[ "$version" != "$template" ]] || continue
         [[ "${version%%.*}" == "${template%%.*}" || "${version%%.*}" == "${newest%%.*}" ]] \
@@ -261,24 +266,27 @@ recheck_molds() {
         have=$(binary_files "$mold" "$version" "$version" | cut -f1)
         offered=$(binary_files "$base" "$template" "$version")
         assets=$(awk -F'\t' -v v="$version" '$1 == v { print $3 }' <<< "$releases")
+        offered_environments=$(cut -f1 <<< "$offered" | sort -u)
         while read -r environment; do
             [[ -n "$environment" ]] || continue
             grep -qxF "$environment" <<< "$have" && continue
             env_files=()
             unpublished=()
+            files_of_env=$(awk -F'\t' -v e="$environment" '$1 == e { print $2 }' <<< "$offered")
             while read -r file; do
                 env_files+=("$file")
                 is_published "$family" "$version" "$file" "$assets" || unpublished+=("$file")
-            done < <(awk -F'\t' -v e="$environment" '$1 == e { print $2 }' <<< "$offered")
+            done <<< "$files_of_env"
+            listed=$(lists_platforms "$mold")
             if [[ ${#unpublished[@]} -gt 0 ]]; then
                 log "${family}: ${version} lacks ${environment}; upstream has no ${unpublished[*]}"
-            elif lists_platforms "$mold"; then
+            elif [[ "$listed" == yes ]]; then
                 log "${family}: ${version} lacks ${environment} and lists its platforms; left"
             else
                 log "${family}: ${version} lacks ${environment}; listed to add ${env_files[*]}"
                 add_binaries "$family" "$version" "$base" "$mold" "$environment" "${env_files[@]}"
             fi
-        done < <(cut -f1 <<< "$offered" | sort -u)
+        done <<< "$offered_environments"
     done <<< "$versions"
 }
 
