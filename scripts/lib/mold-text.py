@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Derive the mold of one release from the mold of another.
+"""Derive the mold of one release, or binaries for it, from the mold of
+another.
 
 Usage:
   mold-text.py urls <base mold.toml> <old> <new> [missing-file ...]
   mold-text.py checksum <url>
   mold-text.py write <base mold.toml> <old> <new> <checksums> <new mold.toml>
                      [missing-file ...]
+  mold-text.py added-urls <base mold.toml> <old> <new> <mold.toml> <file ...>
+  mold-text.py add <base mold.toml> <old> <new> <checksums> <mold.toml>
+                   <file ...>
 
 urls prints the download URLs of the base mold with version <old>
 replaced by <new>, one per line, leaving out the binaries whose file names
@@ -20,6 +24,17 @@ write writes the mold of <new>: the base mold with the version, the URLs
 and their checksums changed, and the binaries given as missing-file left
 out. <checksums> is a JSON object from URL to sha256 that holds every URL
 the new mold downloads. The new mold is checked afterwards.
+
+added-urls prints the URLs of the given files as the base mold would
+download them with version <old> replaced by <new>, one per line. It
+refuses a file that <mold.toml> already downloads or the base mold has no
+binary for, and a <mold.toml> that lists its platforms, since the list
+would need changing too.
+
+add adds to <mold.toml>, the mold of <new>, the binaries of the base mold
+that download the given files. They go after its last binary, with their
+subtables. <checksums> holds the URLs of the added files. The mold is
+checked afterwards.
 
 The mold is edited as text rather than re-serialized, so that comments and
 layout carry over.
@@ -60,6 +75,20 @@ def derived_urls(source, old, new, missing):
         if old not in url:
             sys.exit(f'{url} does not contain {old}')
     return [url.replace(old, new) for url in urls]
+
+
+def added_urls(base_source, mold_source, mold, old, new, files):
+    if 'platforms' in mold_source:
+        sys.exit(f'{mold} lists its platforms; add them by hand')
+    have = {file_name(b['url']) for b in mold_source.get('binaries', [])}
+    offered = {file_name(b['url'].replace(old, new)): b['url'].replace(old, new)
+               for b in base_source.get('binaries', [])}
+    for file in files:
+        if file in have:
+            sys.exit(f'{mold} already downloads {file}')
+        if file not in offered:
+            sys.exit(f'the base mold has no binary that downloads {file}')
+    return [offered[file] for file in files]
 
 
 def github_digest(url):
@@ -155,9 +184,57 @@ def derived_text(text, old, new, checksums, missing):
     return ''.join(out)
 
 
-def check_written(path, new, checksums):
+def is_binary_header(line):
+    return line.startswith(('[[source.binaries]]', '[source.binaries.'))
+
+
+def binary_groups(text):
+    """Returns the [[source.binaries]] entries of a mold as lists of blocks,
+    each entry with the subtables that follow it."""
+    groups = []
+    for block in split_blocks(text):
+        if block[0].startswith('[[source.binaries]]'):
+            groups.append([block])
+        elif block[0].startswith('[source.binaries.') and groups:
+            groups[-1].append(block)
+    return groups
+
+
+def ends_with_blank_line(lines):
+    return bool(lines) and lines[-1].strip() == ''
+
+
+def added_text(base_text, mold_text, old, new, checksums, files):
+    """Returns mold_text with the binary entries of base_text that download
+    files appended after its last binary entry."""
+    added = []
+    for group in binary_groups(base_text):
+        url = re.search(r'^\s*url\s*=\s*"(.*)"', ''.join(group[0]), re.M).group(1)
+        if file_name(url.replace(old, new)) not in files:
+            continue
+        processed = process_block(group[0], old, new, checksums, [])
+        lines = processed + [line for block in group[1:] for line in block]
+        if not ends_with_blank_line(lines):
+            lines.append('\n')
+        added.append(lines)
+    if len(added) != len(files):
+        sys.exit('the base mold does not download every file to add')
+
+    blocks = split_blocks(mold_text)
+    last = max((i for i, b in enumerate(blocks) if is_binary_header(b[0])), default=None)
+    if last is None:
+        sys.exit('the mold has no binaries to add to')
+    if not ends_with_blank_line(blocks[last]):
+        blocks[last].append('\n')
+    blocks[last + 1:last + 1] = added
+    return ''.join(line for block in blocks for line in block)
+
+
+def check_written(path, new, checksums, exact=True):
     """The result must parse, name the new version, and every binary and
-    build source must match the checksums exactly."""
+    build source must have a valid checksum. With exact, its URLs must be
+    those of checksums with the same checksums; without, those of checksums
+    must be among its URLs."""
     with open(path, 'rb') as f:
         mold = tomllib.load(f)
     source = mold['source']
@@ -168,13 +245,18 @@ def check_written(path, new, checksums):
         pairs.append((source['build']['source_url'], source['build']['source_sha256']))
     if mold['metadata']['version'] != new:
         sys.exit(f'version not replaced: expected {new}')
+    urls = [u for u, _ in pairs]
+    if len(set(urls)) != len(urls):
+        sys.exit('a URL is downloaded twice')
     for url, sha256 in pairs:
         if not re.fullmatch(r'[0-9a-f]{64}', sha256):
             sys.exit(f'{url} has no valid checksum')
-        if checksums.get(url) != sha256:
+        if url in checksums and checksums[url] != sha256:
             sys.exit(f'{url} does not have the expected checksum')
-    if sorted(u for u, _ in pairs) != sorted(checksums):
+    if exact and sorted(urls) != sorted(checksums):
         sys.exit('URLs do not match the checksums')
+    if not exact and not set(checksums) <= set(urls):
+        sys.exit('not every added URL is in the mold')
 
 
 def load_source(path):
@@ -197,6 +279,19 @@ def main(argv):
         with open(dst, 'w') as f:
             f.write(text)
         check_written(dst, new, checksums)
+    elif command == 'added-urls' and len(args) >= 5:
+        base, old, new, mold, *files = args
+        print('\n'.join(added_urls(load_source(base), load_source(mold), mold, old, new, files)))
+    elif command == 'add' and len(args) >= 6:
+        base, old, new, checksums, mold, *files = args
+        checksums = json.loads(checksums)
+        with open(base) as f:
+            base_text = f.read()
+        with open(mold) as f:
+            text = added_text(base_text, f.read(), old, new, checksums, files)
+        with open(mold, 'w') as f:
+            f.write(text)
+        check_written(mold, new, checksums, exact=False)
     else:
         print(__doc__.split('\n\n')[1], file=sys.stderr)
         return 2
