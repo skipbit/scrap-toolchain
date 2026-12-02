@@ -30,10 +30,11 @@
 #    "missing": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
 #   {"kind": "add", "id": "llvm-23.1.0-darwin-aarch64", "family": "llvm",
 #    "version": "23.1.0", "base": "molds/llvm/23.1.1",
-#    "mold": "molds/llvm/23.1.0",
+#    "mold": "molds/llvm/23.1.0", "environments": ["darwin-aarch64"],
 #    "files": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
 # where base is the template, missing lists the files of the template that
-# a new release does not have, and files lists the files to add to mold.
+# a new release does not have, and files lists the files to add to mold for
+# the environments it lacks.
 #
 # Environment variables:
 #   GH_TOKEN — GitHub token for the release API (optional locally when gh is
@@ -202,14 +203,16 @@ add_release() {
 }
 
 # Args: $1 = family, $2 = version, $3 = base mold dir, $4 = mold dir,
-#       $5 = environments joined by "-", $6.. = files
+#       $5 = space-separated environments, $6.. = files
 add_binaries() {
     local family="$1" version="$2" base="$3" mold="$4" environments="$5"
     shift 5
     RESULT=$(jq --arg f "$family" --arg v "$version" --arg b "$base" --arg m "$mold" \
         --arg e "$environments" \
-        --args '. + [{kind: "add", id: "\($f)-\($v)-\($e)", family: $f, version: $v,
-                      base: $b, mold: $m, files: $ARGS.positional}]' "$@" <<< "$RESULT")
+        --args '($e | split(" ")) as $envs
+                | . + [{kind: "add", id: "\($f)-\($v)-\($envs | join("-"))", family: $f,
+                        version: $v, base: $b, mold: $m, environments: $envs,
+                        files: $ARGS.positional}]' "$@" <<< "$RESULT")
 }
 
 # Lists the binaries of the template for the environments that the molds of
@@ -246,7 +249,7 @@ recheck_molds() {
         fi
         log "${family}: ${version} lacks ${added_environments[*]}; listed to add ${added_files[*]}"
         add_binaries "$family" "$version" "$base" "$mold" \
-            "$(IFS=-; echo "${added_environments[*]}")" "${added_files[@]}"
+            "${added_environments[*]}" "${added_files[@]}"
     done <<< "$versions"
 }
 
