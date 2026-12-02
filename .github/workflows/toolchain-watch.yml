@@ -170,9 +170,13 @@ jobs:
           echo "type=${TYPE}" >> "$GITHUB_OUTPUT"
 
       # glibc_min is what the index publishes for the binaries, so it is
-      # set to what this release measures rather than carried over.
+      # set to what this release measures rather than carried over. Adding
+      # binaries for other platforms leaves the Linux ones as they were.
       - name: Measure the glibc requirement
-        if: steps.earlier.outputs.skip == 'false' && steps.mold.outputs.type == 'fetch'
+        if: >-
+          steps.earlier.outputs.skip == 'false' && steps.mold.outputs.type == 'fetch'
+          && (matrix.release.kind == 'new'
+              || contains(join(matrix.release.environments, ' '), 'linux-'))
         env:
           KIND: ${{ matrix.release.kind }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
@@ -258,6 +262,7 @@ jobs:
           FAMILY: ${{ matrix.release.family }}
           VERSION: ${{ matrix.release.version }}
           BASE: ${{ matrix.release.base }}
+          NEWEST: ${{ matrix.release.newest }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
           MISSING: ${{ join(matrix.release.missing, ', ') }}
           ENVIRONMENTS: ${{ join(matrix.release.environments, ', ') }}
@@ -276,7 +281,8 @@ jobs:
             if [[ "$KIND" == "add" ]]; then
               echo "Adds ${FILES} to \`${MOLD_DIR}\`. Upstream published them"
               echo "after the mold was registered. The entries are copied from"
-              echo "\`${BASE}\` with the version and checksums changed."
+              echo "\`${BASE}\` with the version, download URLs and checksums"
+              echo "changed."
               echo "Everything else in them, including their subtables, is"
               echo "carried over and needs review."
             else
@@ -285,6 +291,21 @@ jobs:
               echo "Everything else is carried over and needs review."
             fi
             echo
+            if [[ "$KIND" == "new" && "$BASE" != "$NEWEST" ]]; then
+              # Each mold with its version and checksums masked
+              base_version="${BASE##*/}"
+              newest_version="${NEWEST##*/}"
+              sed -E "s/${base_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
+                "${BASE}/mold.toml" > base-masked.toml
+              sed -E "s/${newest_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
+                "${NEWEST}/mold.toml" > newest-masked.toml
+              DIFFER=$(diff base-masked.toml newest-masked.toml | grep -c '^>' || true)
+              echo "**\`${BASE}\` is not the newest mold.** It is copied because"
+              echo "its binaries cover the most platforms. Changes made only in"
+              echo "\`${NEWEST}\` are not carried over. Lines of it that differ"
+              echo "other than in the version and checksums: ${DIFFER}."
+              echo
+            fi
             if [[ -n "$MISSING" ]]; then
               echo "**Upstream has not published ${MISSING}.** The release is"
               echo "older than a week, so the platforms with files are added"

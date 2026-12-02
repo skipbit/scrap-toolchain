@@ -18,22 +18,25 @@
 # that. A release with none of its files, or without the source archive of
 # source.upstream, is never listed.
 #
-# The molds of the same major version as the template that cover fewer
-# environments are checked again: the binaries of the template for the
-# environments they lack are listed as soon as upstream has published them.
-# A mold that lists its platforms is left to be changed by hand.
+# The molds of the major version of the template, and of the newest major
+# version, that cover fewer environments are checked again: the binaries of
+# the template for the environments they lack are listed as soon as
+# upstream has published them. Older major versions are not checked, since
+# some of their environments were left out on purpose. A mold that lists
+# its platforms is left to be changed by hand.
 #
 # Output: JSON array on stdout, one object per release or per mold to add
 # binaries to:
 #   {"kind": "new", "id": "llvm-23.1.0", "family": "llvm",
 #    "version": "23.1.0", "base": "molds/llvm/22.1.0",
+#    "newest": "molds/llvm/22.1.1",
 #    "missing": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
 #   {"kind": "add", "id": "llvm-23.1.0-darwin-aarch64", "family": "llvm",
 #    "version": "23.1.0", "base": "molds/llvm/23.1.1",
 #    "mold": "molds/llvm/23.1.0", "environments": ["darwin-aarch64"],
 #    "files": ["LLVM-23.1.0-macOS-ARM64.tar.xz"]}
-# where base is the template, missing lists the files of the template that
-# a new release does not have, and files lists the files to add to mold for
+# where base is the template, newest is the newest registered mold,
+# missing lists the files of the template that a new release does not have, and files lists the files to add to mold for
 # the environments it lacks.
 #
 # Environment variables:
@@ -193,13 +196,14 @@ sys.exit(0 if datetime.now(timezone.utc) - published > grace else 1)
 EOF
 }
 
-# Args: $1 = family, $2 = version, $3 = base mold dir, $4.. = missing files
+# Args: $1 = family, $2 = version, $3 = base mold dir, $4 = newest mold dir,
+#       $5.. = missing files
 add_release() {
-    local family="$1" version="$2" base="$3"
-    shift 3
-    RESULT=$(jq --arg f "$family" --arg v "$version" --arg b "$base" \
+    local family="$1" version="$2" base="$3" newest="$4"
+    shift 4
+    RESULT=$(jq --arg f "$family" --arg v "$version" --arg b "$base" --arg n "$newest" \
         --args '. + [{kind: "new", id: "\($f)-\($v)", family: $f, version: $v, base: $b,
-                      missing: $ARGS.positional}]' "$@" <<< "$RESULT")
+                      newest: $n, missing: $ARGS.positional}]' "$@" <<< "$RESULT")
 }
 
 # Args: $1 = family, $2 = version, $3 = base mold dir, $4 = mold dir,
@@ -216,16 +220,19 @@ add_binaries() {
 }
 
 # Lists the binaries of the template for the environments that the molds of
-# its major version lack, when upstream has published them.
-# Args: $1 = family, $2 = template version, $3 = registered versions, one
-#       per line, $4 = upstream releases
+# its major version and of the newest major version lack, when upstream has
+# published them.
+# Args: $1 = family, $2 = template version, $3 = newest version,
+#       $4 = registered versions, one per line, $5 = upstream releases
 recheck_molds() {
-    local family="$1" template="$2" versions="$3" releases="$4"
+    local family="$1" template="$2" newest="$3" versions="$4" releases="$5"
     local base="${MOLDS_DIR}/${family}/${template}"
     local version mold have offered assets environment file
     local added_environments added_files
     while read -r version; do
-        [[ "${version%%.*}" == "${template%%.*}" && "$version" != "$template" ]] || continue
+        [[ "$version" != "$template" ]] || continue
+        [[ "${version%%.*}" == "${template%%.*}" || "${version%%.*}" == "${newest%%.*}" ]] \
+            || continue
         mold="${MOLDS_DIR}/${family}/${version}"
         have=$(binary_files "$mold" "$version" "$version" | cut -f1)
         offered=$(binary_files "$base" "$template" "$version")
@@ -292,10 +299,11 @@ for family_dir in "$MOLDS_DIR"/*/; do
             fi
             log "${family}: ${version} is missing ${missing[*]}; listed without them"
         fi
-        add_release "$family" "$version" "$base" "${missing[@]}"
+        add_release "$family" "$version" "$base" "${MOLDS_DIR}/${family}/${newest}" \
+            "${missing[@]}"
     done <<< "$releases"
 
-    recheck_molds "$family" "$template" "$versions" "$releases"
+    recheck_molds "$family" "$template" "$newest" "$versions" "$releases"
 done
 
 jq 'sort_by(.family, (.version | split(".") | map(tonumber)), .kind)' <<< "$RESULT"

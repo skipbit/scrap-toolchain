@@ -27,9 +27,10 @@ the new mold downloads. The new mold is checked afterwards.
 
 added-urls prints the URLs of the given files as the base mold would
 download them with version <old> replaced by <new>, one per line. It
-refuses a file that <mold.toml> already downloads or the base mold has no
-binary for, and a <mold.toml> that lists its platforms, since the list
-would need changing too.
+refuses a file that <mold.toml> already downloads or has a binary for the
+environment of, or that the base mold has no binary for, and a
+<mold.toml> that lists its platforms, since the list would need changing
+too.
 
 add adds to <mold.toml>, the mold of <new>, the binaries of the base mold
 that download the given files. They go after its last binary, with their
@@ -80,15 +81,20 @@ def derived_urls(source, old, new, missing):
 def added_urls(base_source, mold_source, mold, old, new, files):
     if 'platforms' in mold_source:
         sys.exit(f'{mold} lists its platforms; add them by hand')
+    def environment(binary):
+        return f"{binary['platform']}-{binary['arch']}"
+
     have = {file_name(b['url']) for b in mold_source.get('binaries', [])}
-    offered = {file_name(b['url'].replace(old, new)): b['url'].replace(old, new)
-               for b in base_source.get('binaries', [])}
+    covered = {environment(b) for b in mold_source.get('binaries', [])}
+    offered = {file_name(b['url'].replace(old, new)): b for b in base_source.get('binaries', [])}
     for file in files:
         if file in have:
             sys.exit(f'{mold} already downloads {file}')
         if file not in offered:
             sys.exit(f'the base mold has no binary that downloads {file}')
-    return [offered[file] for file in files]
+        if environment(offered[file]) in covered:
+            sys.exit(f'{mold} already has a binary for {environment(offered[file])}')
+    return [offered[file]['url'].replace(old, new) for file in files]
 
 
 def github_digest(url):
@@ -209,11 +215,13 @@ def added_text(base_text, mold_text, old, new, checksums, files):
     files appended after its last binary entry."""
     added = []
     for group in binary_groups(base_text):
-        url = re.search(r'^\s*url\s*=\s*"(.*)"', ''.join(group[0]), re.M).group(1)
-        if file_name(url.replace(old, new)) not in files:
+        m = re.search(r'^\s*url\s*=\s*"(.*)"', ''.join(group[0]), re.M)
+        if m is None:
+            sys.exit('a binary of the base mold has no url line to read')
+        if file_name(m.group(1).replace(old, new)) not in files:
             continue
-        processed = process_block(group[0], old, new, checksums, [])
-        lines = processed + [line for block in group[1:] for line in block]
+        lines = [line for block in group
+                 for line in process_block(block, old, new, checksums, [])]
         if not ends_with_blank_line(lines):
             lines.append('\n')
         added.append(lines)
