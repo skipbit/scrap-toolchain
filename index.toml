@@ -1,6 +1,6 @@
 [index]
 schema_version = 1
-generated_at = "2026-11-30T15:18:46Z"
+generated_at = "2026-12-03T02:01:52Z"
 generator = "scripts/generate-index.sh"
 
 [[toolchains]]
