@@ -1,11 +1,13 @@
 name: Toolchain Watch
 
-# Opens one pull request per upstream release that has no mold yet. The
-# pull requests are reviewed and merged by hand; merging starts Ingot Cast
-# as for any other mold change.
+# Opens one pull request per upstream release that has no mold yet, and
+# one per environment that a mold lacks and for which upstream has since
+# published binaries. The pull requests are reviewed and merged by hand;
+# merging starts Ingot Cast as for any other mold change.
 #
-# A pull request is opened once per release. Closing it without merging
-# keeps the release out: the workflow does not open it again.
+# A pull request is opened once per release or per environment of a mold.
+# Closing it without merging keeps it out: the workflow does not open it
+# again.
 on:
   schedule:
     - cron: '17 3 * * 1'
@@ -16,7 +18,7 @@ on:
         type: boolean
         default: false
       only:
-        description: 'Limit to one release, e.g. llvm-22.1.1'
+        description: 'Limit to one release or set of binaries, e.g. llvm-22.1.1 or llvm-23.1.6-darwin-aarch64'
         type: string
         default: ''
 
@@ -55,22 +57,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ONLY: ${{ inputs.only }}
         run: |
-          RELEASES=$(scripts/find-new-releases.sh)
+          if ! RELEASES=$(scripts/find-new-releases.sh 2> find.log); then
+            cat find.log >&2
+            exit 1
+          fi
+          cat find.log >&2
           if [[ -n "$ONLY" ]]; then
             RELEASES=$(jq --arg id "$ONLY" 'map(select(.id == $id))' <<< "$RELEASES")
           fi
           echo "releases=$(jq -c . <<< "$RELEASES")" >> "$GITHUB_OUTPUT"
 
+          NEW=$(jq 'map(select(.kind == "new"))' <<< "$RELEASES")
+          ADD=$(jq 'map(select(.kind == "add"))' <<< "$RELEASES")
           {
             echo "## New releases"
             echo
-            if [[ "$(jq length <<< "$RELEASES")" -eq 0 ]]; then
+            if [[ "$(jq length <<< "$NEW")" -eq 0 ]]; then
               echo "None."
             else
               echo "| Release | Derived from | Missing files |"
               echo "|---------|--------------|---------------|"
-              jq -r '.[] | "| \(.id) | \(.base) | \(.missing | join(", ")) |"' <<< "$RELEASES"
+              jq -r '.[] | "| \(.id) | \(.base) | \(.missing | join(", ")) |"' <<< "$NEW"
             fi
+            echo
+            echo "## Binaries to add"
+            echo
+            if [[ "$(jq length <<< "$ADD")" -eq 0 ]]; then
+              echo "None."
+            else
+              echo "| Mold | Environment | Copied from | Files |"
+              echo "|------|-------------|-------------|-------|"
+              jq -r '.[] | "| \(.mold) | \(.environment) | \(.base) | \(.files | join(", ")) |"' <<< "$ADD"
+            fi
+            echo
+            echo "## Log"
+            echo
+            echo '```'
+            cat find.log
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   open-pull-request:
@@ -121,12 +145,20 @@ jobs:
         id: mold
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          KIND: ${{ matrix.release.kind }}
           BASE: ${{ matrix.release.base }}
           VERSION: ${{ matrix.release.version }}
           MISSING: ${{ join(matrix.release.missing, ' ') }}
+          MOLD: ${{ matrix.release.mold }}
+          FILES: ${{ join(matrix.release.files, ' ') }}
         run: |
-          # shellcheck disable=SC2086  # MISSING is a list of file names
-          MOLD_DIR=$(scripts/write-mold.sh "$BASE" "$VERSION" $MISSING)
+          if [[ "$KIND" == "add" ]]; then
+            read -ra FILE_LIST <<< "$FILES"
+            MOLD_DIR=$(scripts/add-binaries.sh "$BASE" "$MOLD" "${FILE_LIST[@]}")
+          else
+            # shellcheck disable=SC2086  # MISSING is a list of file names
+            MOLD_DIR=$(scripts/write-mold.sh "$BASE" "$VERSION" $MISSING)
+          fi
           echo "dir=${MOLD_DIR}" >> "$GITHUB_OUTPUT"
 
           TYPE=$(MOLD_DIR="$MOLD_DIR" python3 - <<'EOF'
@@ -138,10 +170,15 @@ jobs:
           echo "type=${TYPE}" >> "$GITHUB_OUTPUT"
 
       # glibc_min is what the index publishes for the binaries, so it is
-      # set to what this release measures rather than carried over.
+      # set to what this release measures rather than carried over. Adding
+      # binaries for other platforms leaves the Linux ones as they were.
       - name: Measure the glibc requirement
-        if: steps.earlier.outputs.skip == 'false' && steps.mold.outputs.type == 'fetch'
+        if: >-
+          steps.earlier.outputs.skip == 'false' && steps.mold.outputs.type == 'fetch'
+          && (matrix.release.kind == 'new'
+              || startsWith(matrix.release.environment, 'linux-'))
         env:
+          KIND: ${{ matrix.release.kind }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
         run: |
           set -o pipefail
@@ -185,7 +222,7 @@ jobs:
           # Writes the highest measured version into the mold as glibc_min,
           # and the pull request body fragment describing it.
           python3 - "${MOLD_DIR}/mold.toml" measured.txt excluded.txt > glibc-section.md <<'EOF'
-          import re, sys
+          import os, re, sys
           mold, measured, excluded = sys.argv[1:]
           with open(measured) as f:
               rows = dict(line.strip().split('=', 1) for line in f)
@@ -208,8 +245,9 @@ jobs:
               print(f"- {arch}: {value}")
           print()
           if old.group(1) != need:
-              print(f"**This changes `glibc_min` from {old.group(1)}** in the")
-              print("mold it was copied from.")
+              print(f"**This changes `glibc_min` from {old.group(1)}**", end=' ')
+              print("in the mold it was copied from." if os.environ['KIND'] == 'new'
+                    else "that the mold had.")
               print()
           EOF
           cat glibc-section.md
@@ -220,20 +258,58 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BRANCH: toolchain/${{ matrix.release.id }}
+          KIND: ${{ matrix.release.kind }}
           FAMILY: ${{ matrix.release.family }}
           VERSION: ${{ matrix.release.version }}
           BASE: ${{ matrix.release.base }}
+          NEWEST: ${{ matrix.release.newest }}
           MOLD_DIR: ${{ steps.mold.outputs.dir }}
           MISSING: ${{ join(matrix.release.missing, ', ') }}
+          ENVIRONMENT: ${{ matrix.release.environment }}
+          FILES: ${{ join(matrix.release.files, ', ') }}
           SOURCE_TYPE: ${{ steps.mold.outputs.type }}
         run: |
-          TITLE="feat: add ${FAMILY^^} ${VERSION} mold definition"
+          if [[ "$KIND" == "add" ]]; then
+            TITLE="feat: add ${ENVIRONMENT} binaries to the ${FAMILY^^} ${VERSION} mold"
+            KEPT_OUT="these binaries"
+          else
+            TITLE="feat: add ${FAMILY^^} ${VERSION} mold definition"
+            KEPT_OUT="this release"
+          fi
 
           {
-            echo "Adds the mold for ${FAMILY^^} ${VERSION}, copied from \`${BASE}\`"
-            echo "with the version, download URLs and checksums changed."
-            echo "Everything else is carried over and needs review."
+            if [[ "$KIND" == "add" ]]; then
+              echo "Adds ${FILES} to \`${MOLD_DIR}\`. Upstream published them"
+              echo "after the mold was registered. The entries are copied from"
+              echo "\`${BASE}\` with the version, download URLs and checksums"
+              echo "changed."
+              echo "Everything else in them, including their subtables, is"
+              echo "carried over and needs review."
+            else
+              echo "Adds the mold for ${FAMILY^^} ${VERSION}, copied from \`${BASE}\`"
+              echo "with the version, download URLs and checksums changed."
+              echo "Everything else is carried over and needs review."
+            fi
             echo
+            if [[ "$KIND" == "new" && "$BASE" != "$NEWEST" ]]; then
+              # Each mold with its version and checksums masked, and the base
+              # without the platforms it has beyond the newest mold
+              base_version="${BASE##*/}"
+              newest_version="${NEWEST##*/}"
+              python3 scripts/lib/mold-text.py shared "${BASE}/mold.toml" "${NEWEST}/mold.toml" \
+                > base-shared.toml
+              sed -E "s/${base_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
+                base-shared.toml > base-masked.toml
+              sed -E "s/${newest_version//./\\.}/VERSION/g; s/[0-9a-f]{64}/SHA256/" \
+                "${NEWEST}/mold.toml" > newest-masked.toml
+              DIFFER=$(diff base-masked.toml newest-masked.toml | grep -c '^[<>]' || true)
+              echo "**\`${BASE}\` is not the newest mold.** It is copied because"
+              echo "its binaries cover the most platforms. Changes made only in"
+              echo "\`${NEWEST}\` are not carried over. Lines added or removed"
+              echo "between the two, other than in the version, the checksums"
+              echo "and the platforms only \`${BASE}\` has: ${DIFFER}."
+              echo
+            fi
             if [[ -n "$MISSING" ]]; then
               echo "**Upstream has not published ${MISSING}.** The release is"
               echo "older than a week, so the platforms with files are added"
@@ -250,7 +326,7 @@ jobs:
               echo
             fi
             echo "Opened by the Toolchain Watch workflow and never merged"
-            echo "automatically. Closing it without merging keeps this release"
+            echo "automatically. Closing it without merging keeps ${KEPT_OUT}"
             echo "out; the workflow will not open it again."
           } > pr-body.md
 
