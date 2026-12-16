@@ -1,6 +1,6 @@
 [index]
 schema_version = 1
-generated_at = "2026-12-03T02:01:52Z"
+generated_at = "2026-12-16T01:46:40Z"
 generator = "scripts/generate-index.sh"
 
 [[toolchains]]
@@ -2304,5 +2304,32 @@ origin = "scrap-release"
 registry = "ghcr.io/skipbit/scrap-toolchain"
 tag = "llvm:23.1.6"
 digest = "sha256:94b26849fbc99cde116129664251933eba52de4428356bff3dc061f091e1de73"
+glibc_version = "2.34"
+
+[[toolchains]]
+family = "llvm"
+version = "23.1.7"
+status = "active"
+license = "Apache-2.0 WITH LLVM-exception"
+source_type = "fetch"
+compiler = "clang++"
+c_compiler = "clang"
+
+[[toolchains.ingots]]
+platform = "linux"
+arch = "aarch64"
+origin = "scrap-release"
+registry = "ghcr.io/skipbit/scrap-toolchain"
+tag = "llvm:23.1.7"
+digest = "sha256:a09ab52fe42a02fef0d2c5daab494f943dd1b2f7af57c83d049c314594205dde"
+glibc_version = "2.34"
+
+[[toolchains.ingots]]
+platform = "linux"
+arch = "x86_64"
+origin = "scrap-release"
+registry = "ghcr.io/skipbit/scrap-toolchain"
+tag = "llvm:23.1.7"
+digest = "sha256:fb7acc964ece69309eab1a8fa286cc27e522739c830bf6002ee9f643d71ce7a8"
 glibc_version = "2.34"
 
