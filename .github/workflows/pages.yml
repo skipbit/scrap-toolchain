@@ -1,0 +1,50 @@
+# Publishes index.toml on GitHub Pages, at
+# https://skipbit.github.io/scrap-toolchain/index.toml, next to the copy on
+# main. Index Update pushes with an app token, so its commits trigger this.
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.toml'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A deployment is not cancelled halfway; the newer one follows it.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read   # checking out index.toml
+      pages: write     # deploying to Pages
+      id-token: write  # proving where the deployment comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}index.toml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Stage the site
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          cp index.toml "$RUNNER_TEMP/site/index.toml"
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5
