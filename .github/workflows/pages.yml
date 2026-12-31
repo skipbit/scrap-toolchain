@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      contents: read   # checking out index.toml
       pages: write     # deploying to Pages
       id-token: write  # proving where the deployment comes from
     environment:
